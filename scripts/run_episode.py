@@ -16,8 +16,12 @@ from src.common.schemas import TaskSpec
 from src.agent.controllers import ThorController
 from src.perception.detector import YOLODetector
 from src.perception.depth import HeuristicDepthEstimator
+from src.perception.depth import DepthAnythingEstimator
+from src.perception.matcher import CLIPMatcher
 from src.perception.pipeline import PerceptionPipeline
 from src.decision.rule_policy import RulePolicy
+from src.decision.llm_policy import LLMPolicy
+from src.task.parser import TaskParser
 from src.agent.runner import EpisodeRunner
 from src.common.logger import setup_logger
 
@@ -39,25 +43,35 @@ def main():
         config = yaml.safe_load(f)
     config["episode"]["max_steps"] = args.max_steps
 
-    # Create components
+    # Create components based on strategy
     controller = ThorController(config)
     detector = YOLODetector(
         model_name=config["perception"]["detector"]["model"],
         confidence=config["perception"]["detector"]["confidence"]
     )
-    depth = HeuristicDepthEstimator()
-    pipeline = PerceptionPipeline(detector=detector, matcher=None, depth_estimator=depth)
-    policy = RulePolicy()
+
+    if args.strategy == "llm":
+        matcher = CLIPMatcher(model_name=config["perception"]["matcher"]["model"])
+        depth = DepthAnythingEstimator()
+        llm_config = config["decision"]["llm"]
+        api_key = os.environ.get(llm_config.get("api_key_env", "OPENAI_API_KEY"), "")
+        policy = LLMPolicy(
+            api_key=api_key,
+            model=llm_config.get("model", "gpt-5.2"),
+            timeout=llm_config.get("timeout", 30.0),
+            max_retries=llm_config.get("max_retries", 1),
+        )
+    else:
+        matcher = None
+        depth = HeuristicDepthEstimator()
+        policy = RulePolicy()
+
+    pipeline = PerceptionPipeline(detector=detector, matcher=matcher, depth_estimator=depth)
     runner = EpisodeRunner(controller, pipeline, policy, config)
 
     # Parse task
-    task = TaskSpec(
-        instruction=args.instruction,
-        task_type="navigation",
-        target_object=args.instruction.split()[-1].lower(),  # simple: last word
-        target_attributes=[],
-        interact_action=None
-    )
+    parser = TaskParser()
+    task = parser.parse(args.instruction)
 
     # Run
     logger.info(f"Running: '{args.instruction}' in {args.scene} with {args.strategy} strategy")

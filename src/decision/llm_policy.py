@@ -1,4 +1,3 @@
-import json
 import os
 import time
 from openai import OpenAI
@@ -14,9 +13,11 @@ VALID_ACTIONS = ["MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT", "STOP",
 
 NAV_ACTIONS = ["MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT", "STOP"]
 
+TURN_ACTIONS = {"TURN_LEFT", "TURN_RIGHT"}
+
 
 class LLMPolicy(DecisionPolicy):
-    def __init__(self, api_key: str = None, model: str = "gpt-5.2", timeout: float = 2.0, max_retries: int = 1):
+    def __init__(self, api_key: str = None, model: str = "gpt-5.2", timeout: float = 30.0, max_retries: int = 1):
         self.model = model
         self.timeout = timeout
         self.max_retries = max_retries
@@ -35,6 +36,18 @@ class LLMPolicy(DecisionPolicy):
                perception: PerceptionResult, history: list[ActionDecision]) -> ActionDecision:
         start = time.time()
 
+        # Anti-loop: if oscillating (LEFT-RIGHT alternating) or too many turns without progress, force forward
+        loop_action = self._detect_loop(history)
+        if loop_action:
+            latency = (time.time() - start) * 1000
+            logger.info(f"Loop detected, overriding with {loop_action}")
+            return ActionDecision(
+                action=loop_action,
+                reason=f"Breaking oscillation loop",
+                policy_name="llm_loop_break",
+                latency_ms=latency,
+            )
+
         try:
             prompt = self._build_prompt(task, perception, history)
             response = self._call_llm(prompt)
@@ -51,6 +64,34 @@ class LLMPolicy(DecisionPolicy):
             logger.warning(f"LLM error: {e}, falling back to rule")
             return self._fallback(task, observation, perception, history, start)
 
+    def _detect_loop(self, history: list[ActionDecision]) -> str | None:
+        """Detect oscillation or excessive turning. Returns override action or None."""
+        if len(history) < 4:
+            return None
+
+        recent = [h.action for h in history[-6:]]
+
+        # Pattern 1: LEFT-RIGHT-LEFT-RIGHT oscillation (alternating turns)
+        if len(recent) >= 4:
+            last4 = recent[-4:]
+            if last4 in (["TURN_LEFT", "TURN_RIGHT", "TURN_LEFT", "TURN_RIGHT"],
+                         ["TURN_RIGHT", "TURN_LEFT", "TURN_RIGHT", "TURN_LEFT"]):
+                return "MOVE_FORWARD"
+
+        # Pattern 2: 5+ turns out of last 6 actions with no MOVE_FORWARD
+        turn_count = sum(1 for a in recent if a in TURN_ACTIONS)
+        forward_count = sum(1 for a in recent if a == "MOVE_FORWARD")
+        if turn_count >= 5 and forward_count == 0:
+            return "MOVE_FORWARD"
+
+        # Pattern 3: 8+ consecutive turns across longer history
+        if len(history) >= 8:
+            last8 = [h.action for h in history[-8:]]
+            if all(a in TURN_ACTIONS for a in last8):
+                return "MOVE_FORWARD"
+
+        return None
+
     def _build_prompt(self, task, perception, history):
         # Determine available actions
         if task.task_type == "interaction" and task.interact_action:
@@ -63,9 +104,19 @@ class LLMPolicy(DecisionPolicy):
         det_summary = ", ".join(f"{d.label}({d.confidence:.2f})" for d in perception.detections) if perception.detections else "None"
 
         # Summarize recent actions
-        recent = [h.action for h in history[-5:]] if history else []
+        recent = [h.action for h in history[-8:]] if history else []
 
-        return f"""You are an indoor navigation agent. Choose the next action based on the information below.
+        # Count recent turns vs forwards
+        recent_turns = sum(1 for a in recent[-6:] if a in TURN_ACTIONS) if recent else 0
+        recent_forwards = sum(1 for a in recent[-6:] if a == "MOVE_FORWARD") if recent else 0
+
+        return f"""You are an indoor navigation agent. Choose the next action to reach the target object.
+
+CRITICAL RULES:
+- Do NOT oscillate between TURN_LEFT and TURN_RIGHT. If you just turned one way, do NOT immediately turn back.
+- If you have been turning for several steps without finding the target, MOVE_FORWARD to explore new areas.
+- Prefer MOVE_FORWARD over turning when the target is not visible and you've already scanned around.
+- If target is visible and NEAR, STOP. If target is in center and FAR, MOVE_FORWARD.
 
 Task: {task.instruction}
 Target object: {task.target_object}
@@ -73,8 +124,9 @@ Detected objects: {det_summary}
 Target visible: {perception.target_found}
 Target position: {perception.target_detection.screen_position if perception.target_detection else 'N/A'}
 Target distance: {perception.distance_level or 'N/A'}
-Recent actions: {recent}
-Collision: {perception.target_detection is None and len(history) > 0}
+Recent actions (last {len(recent)}): {recent}
+Recent turns: {recent_turns}, Recent forwards: {recent_forwards}
+Collision: {observation.collision}
 
 Available actions: {', '.join(available)}
 Output ONLY one action name, nothing else."""
