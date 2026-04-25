@@ -49,7 +49,7 @@ class LLMPolicy(DecisionPolicy):
             )
 
         try:
-            prompt = self._build_prompt(task, perception, history)
+            prompt = self._build_prompt(task, observation, perception, history)
             response = self._call_llm(prompt)
             action = self._parse_action(response)
 
@@ -92,7 +92,7 @@ class LLMPolicy(DecisionPolicy):
 
         return None
 
-    def _build_prompt(self, task, perception, history):
+    def _build_prompt(self, task, observation, perception, history):
         # Determine available actions
         if task.task_type == "interaction" and task.interact_action:
             interact_action = f"INTERACT_{task.interact_action.upper()}"
