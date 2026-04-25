@@ -54,7 +54,8 @@ class Visualizer:
         target_det = perception.target_detection
 
         for det in perception.detections:
-            is_target = (target_det is not None and det is target_det)
+            is_target = (target_det is not None and det.bbox == target_det.bbox
+                         and det.label == target_det.label)
             color = COLOR_TARGET if is_target else COLOR_NON_TARGET
 
             x1, y1, x2, y2 = [int(v) for v in det.bbox]
@@ -111,7 +112,7 @@ class Visualizer:
         """
         if not result.frames:
             logger.warning("No frames in EpisodeResult, cannot generate video")
-            return output_path
+            return None
 
         # Ensure output directory exists
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -125,7 +126,7 @@ class Visualizer:
 
         if not writer.isOpened():
             logger.error(f"Failed to open VideoWriter for {output_path}")
-            return output_path
+            return None
 
         for i, frame in enumerate(result.frames):
             # Convert RGB to BGR for OpenCV
