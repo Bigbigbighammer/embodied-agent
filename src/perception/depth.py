@@ -114,9 +114,10 @@ class DepthAnythingEstimator(DepthEstimator):
         if self._fallback is not None:
             return self._fallback.estimate(image, detection)
 
-        # Run depth inference
-        img_rgb = image[:, :, ::-1] if image.shape[2] == 3 else image  # RGB -> BGR for OpenCV-style input
-        depth_map = self._model.infer_image(img_rgb)
+        # Run depth inference (model expects RGB, image is already RGB)
+        import torch
+        with torch.no_grad():
+            depth_map = self._model.infer_image(image)
 
         # Average depth within detection bbox
         x1, y1, x2, y2 = [int(v) for v in detection.bbox]

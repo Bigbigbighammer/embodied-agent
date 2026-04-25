@@ -69,11 +69,8 @@ def build_llm_pipeline(config: dict) -> PerceptionPipeline:
     matcher = CLIPMatcher(
         model_name=config["perception"]["matcher"]["model"],
     )
-    depth_config = config["perception"]["depth"]
-    depth = DepthAnythingEstimator(
-        near_threshold=depth_config.get("near_threshold", 0.15),
-        far_threshold=depth_config.get("far_threshold", 0.05),
-    )
+    # Use DepthAnything defaults (0.4/0.7) — heuristic thresholds are not applicable
+    depth = DepthAnythingEstimator()
     return PerceptionPipeline(detector=detector, matcher=matcher, depth_estimator=depth)
 
 
@@ -239,17 +236,17 @@ def main():
 
     logger.info(f"Generated {len(episodes)} episode specifications")
 
+    # Load scenes config once for strategies and experiment settings
+    with open(args.scenes) as f:
+        scenes_config = yaml.safe_load(f)
+
     # Determine strategies
     if args.strategies:
         strategies = args.strategies
     else:
-        with open(args.scenes) as f:
-            scenes_config = yaml.safe_load(f)
         strategies = scenes_config.get("experiment", {}).get("strategies", ["rule", "llm"])
 
     # Override episode config with scenes.yaml experiment settings
-    with open(args.scenes) as f:
-        scenes_config = yaml.safe_load(f)
     experiment = scenes_config.get("experiment", {})
     if "max_steps" in experiment:
         config.setdefault("episode", {})["max_steps"] = experiment["max_steps"]
