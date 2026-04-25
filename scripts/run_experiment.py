@@ -16,6 +16,9 @@ import yaml
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from dotenv import load_dotenv
+load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+
 from src.common.schemas import EpisodeResult
 from src.common.logger import setup_logger
 from src.task.episode_generator import EpisodeGenerator

@@ -25,7 +25,11 @@ class LLMPolicy(DecisionPolicy):
 
         # Init OpenAI client
         key = api_key or os.environ.get("OPENAI_API_KEY", "")
-        self.client = OpenAI(api_key=key) if key else None
+        base_url = os.environ.get("OPENAI_BASE_URL", None)
+        client_kwargs = {"api_key": key}
+        if base_url:
+            client_kwargs["base_url"] = base_url
+        self.client = OpenAI(**client_kwargs) if key else None
 
     def decide(self, task: TaskSpec, observation: Observation,
                perception: PerceptionResult, history: list[ActionDecision]) -> ActionDecision:
