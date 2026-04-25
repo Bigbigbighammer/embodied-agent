@@ -1,0 +1,27 @@
+scenes:
+  - FloorPlan1
+  - FloorPlan2
+  - FloorPlan3
+  - FloorPlan4
+
+targets:
+  navigation:
+    - object: "chair"
+      instructions: ["Go to the chair", "Find the chair", "Navigate to the chair"]
+    - object: "sofa"
+      instructions: ["Go to the sofa", "Find the sofa"]
+    - object: "microwave"
+      instructions: ["Go to the microwave", "Find the microwave"]
+  interaction:
+    - object: "fridge"
+      action: "open"
+      instructions: ["Open the fridge"]
+    - object: "mug"
+      action: "pickup"
+      instructions: ["Pick up the mug"]
+
+experiment:
+  episodes_per_target: 3
+  max_steps: 100
+  success_distance: 1.5
+  strategies: ["rule", "llm"]

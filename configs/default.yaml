@@ -1,0 +1,36 @@
+thor:
+  width: 300
+  height: 300
+  field_of_view: 90
+  render_depth_image: false
+  render_instance_segmentation: false
+
+perception:
+  detector:
+    model: "yolov8n.pt"
+    confidence: 0.3
+  matcher:
+    model: "ViT-B/32"
+    enabled: true
+  depth:
+    mode: "heuristic"
+    near_threshold: 0.15
+    far_threshold: 0.05
+
+decision:
+  strategy: "rule"
+  llm:
+    model: "gpt-5.2"
+    api_key_env: "OPENAI_API_KEY"
+    timeout: 2.0
+    max_retries: 1
+
+episode:
+  max_steps: 100
+  success_distance: 1.5
+
+output:
+  dir: "outputs"
+  save_frames: true
+  save_video: true
+  video_fps: 5
