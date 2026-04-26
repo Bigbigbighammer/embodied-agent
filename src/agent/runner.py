@@ -27,9 +27,26 @@ class EpisodeRunner:
             # Perceive
             perception = self.perception_pipeline.process(obs, task)
 
+            # Log perception details
+            if perception.detections:
+                det_details = []
+                for d in perception.detections:
+                    det_details.append(f"{d.label}(conf={d.confidence:.2f},pos={d.screen_position},clip={d.clip_score:.2f})")
+                logger.info(f"  [Perception] YOLO detected: {', '.join(det_details)}")
+            else:
+                logger.info(f"  [Perception] YOLO detected: nothing")
+
+            if perception.target_found:
+                td = perception.target_detection
+                logger.info(f"  [Perception] Target matched: {td.label} at {td.screen_position}, clip_score={td.clip_score:.2f}")
+                logger.info(f"  [Perception] Distance: {perception.distance_level}")
+            else:
+                logger.info(f"  [Perception] Target NOT matched")
+
             # Decide
             decision = self.decision_policy.decide(task, obs, perception, history)
             history.append(decision)
+            logger.info(f"  [Decision] {decision.action} | reason={decision.reason} | policy={decision.policy_name} | latency={decision.latency_ms:.0f}ms")
             logger.info(f"Step {step+1}: {decision.action} ({decision.reason})")
 
             # Check STOP

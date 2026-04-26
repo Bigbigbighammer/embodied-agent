@@ -74,6 +74,10 @@ class LLMPolicy(DecisionPolicy):
             response = self._call_llm()
             action = self._parse_action(response)
 
+            # Log LLM conversation details
+            logger.info(f"  [LLM] Conversation turns: {len(self._messages)//2}")
+            logger.info(f"  [LLM] Raw response: '{response}' -> parsed: '{action}'")
+
             # Record LLM's decision as assistant message
             self._messages.append({"role": "assistant", "content": action})
 
