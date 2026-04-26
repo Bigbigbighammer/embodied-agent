@@ -15,6 +15,9 @@ NAV_ACTIONS = ["MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT", "STOP"]
 
 TURN_ACTIONS = {"TURN_LEFT", "TURN_RIGHT"}
 
+# Max conversation turns to keep (bounds token usage)
+MAX_CONVERSATION_TURNS = 20
+
 
 class LLMPolicy(DecisionPolicy):
     def __init__(self, api_key: str = None, model: str = "gpt-5.2", timeout: float = 30.0, max_retries: int = 1):
@@ -23,6 +26,10 @@ class LLMPolicy(DecisionPolicy):
         self.max_retries = max_retries
         self.name = "llm"
         self._fallback_policy = RulePolicy()
+
+        # Multi-turn conversation memory
+        self._messages: list[dict] = []
+        self._current_task_desc: str = ""
 
         # Init OpenAI client
         key = api_key or os.environ.get("OPENAI_API_KEY", "")
@@ -36,11 +43,12 @@ class LLMPolicy(DecisionPolicy):
                perception: PerceptionResult, history: list[ActionDecision]) -> ActionDecision:
         start = time.time()
 
-        # Anti-loop: if oscillating (LEFT-RIGHT alternating) or too many turns without progress, force forward
+        # Anti-loop: if oscillating or excessive turning, force forward
         loop_action = self._detect_loop(history)
         if loop_action:
             latency = (time.time() - start) * 1000
             logger.info(f"Loop detected, overriding with {loop_action}")
+            self._append_observation(observation, perception, forced=f"loop_break->{loop_action}")
             return ActionDecision(
                 action=loop_action,
                 reason=f"Breaking oscillation loop",
@@ -48,10 +56,26 @@ class LLMPolicy(DecisionPolicy):
                 latency_ms=latency,
             )
 
+        # Initialize conversation on first call for this task
+        task_desc = f"{task.instruction}|{task.target_object}"
+        if task_desc != self._current_task_desc:
+            self._messages = []
+            self._current_task_desc = task_desc
+            self._messages.append({"role": "system", "content": self._build_system_prompt(task)})
+
         try:
-            prompt = self._build_prompt(task, observation, perception, history)
-            response = self._call_llm(prompt)
+            # Append current observation as user message
+            obs_msg = self._build_observation_message(observation, perception, history)
+            self._messages.append({"role": "user", "content": obs_msg})
+
+            # Trim conversation to stay within limits
+            self._trim_conversation()
+
+            response = self._call_llm()
             action = self._parse_action(response)
+
+            # Record LLM's decision as assistant message
+            self._messages.append({"role": "assistant", "content": action})
 
             if self._validate(action):
                 latency = (time.time() - start) * 1000
@@ -64,6 +88,88 @@ class LLMPolicy(DecisionPolicy):
             logger.warning(f"LLM error: {e}, falling back to rule")
             return self._fallback(task, observation, perception, history, start)
 
+    def _build_system_prompt(self, task) -> str:
+        """Build the system prompt that persists across the conversation."""
+        if task.task_type == "interaction" and task.interact_action:
+            available = NAV_ACTIONS + [f"INTERACT_{task.interact_action.upper()}"]
+        else:
+            available = NAV_ACTIONS
+
+        return f"""You are an indoor navigation agent in a 3D environment. Your goal is to find and reach the target object.
+
+MISSION: {task.instruction}
+TARGET: {task.target_object}
+
+RULES:
+1. You see through a front-facing camera (90° field of view). You CANNOT see behind or to the sides.
+2. Each step you get an observation with detected objects, collision info, and heading.
+3. Do NOT oscillate between TURN_LEFT and TURN_RIGHT — pick a direction and commit.
+4. If you've been turning without finding the target, MOVE_FORWARD to explore new areas.
+5. If collision=True, you just hit a wall. Do NOT MOVE_FORWARD again — turn instead.
+6. Use your conversation memory: remember what you've seen and where you've been.
+7. STOP only when target is visible and NEAR. Do NOT STOP if target is not found.
+
+ACTIONS: {', '.join(available)}
+Respond with ONLY one action name per turn."""
+
+    def _build_observation_message(self, observation, perception, history) -> str:
+        """Build the observation summary for the current step."""
+        parts = [f"Step {observation.step + 1}"]
+
+        # Collision — most important signal
+        if observation.collision:
+            parts.append("!! COLLISION — you hit a wall, cannot go forward")
+
+        # Heading
+        parts.append(f"Heading: {observation.agent_heading:.0f}°")
+
+        # Detections
+        if perception.detections:
+            det_strs = []
+            for d in perception.detections:
+                s = f"{d.label}(conf={d.confidence:.2f}"
+                if d.clip_score > 0:
+                    s += f",clip={d.clip_score:.2f}"
+                s += f",pos={d.screen_position})"
+                det_strs.append(s)
+            parts.append(f"Detected: {', '.join(det_strs)}")
+        else:
+            parts.append("Detected: nothing in view")
+
+        # Target status
+        if perception.target_found and perception.target_detection:
+            td = perception.target_detection
+            parts.append(f">>> TARGET FOUND: {td.label} at {td.screen_position}, distance={perception.distance_level}")
+        else:
+            parts.append("Target: not visible")
+
+        # Recent action summary
+        if history:
+            recent = [h.action for h in history[-6:]]
+            turns = sum(1 for a in recent if a in TURN_ACTIONS)
+            forwards = sum(1 for a in recent if a == "MOVE_FORWARD")
+            parts.append(f"Recent({len(recent)}): turns={turns}, forwards={forwards}")
+
+        return " | ".join(parts)
+
+    def _append_observation(self, observation, perception, forced: str = None):
+        """Append observation to conversation even when action was overridden."""
+        obs_msg = self._build_observation_message(observation, perception, [])
+        if forced:
+            obs_msg += f" [SYSTEM OVERRIDE: {forced}]"
+        self._messages.append({"role": "user", "content": obs_msg})
+        self._messages.append({"role": "assistant", "content": forced.split("->")[-1] if forced else "N/A"})
+
+    def _trim_conversation(self):
+        """Keep conversation within token budget by trimming old messages."""
+        # Keep system message + last N turns (1 turn = 1 user + 1 assistant = 2 messages)
+        if len(self._messages) > MAX_CONVERSATION_TURNS * 2 + 1:
+            # Always keep system prompt (index 0)
+            system_msg = self._messages[0]
+            # Keep the most recent messages
+            recent = self._messages[-(MAX_CONVERSATION_TURNS * 2):]
+            self._messages = [system_msg] + recent
+
     def _detect_loop(self, history: list[ActionDecision]) -> str | None:
         """Detect oscillation or excessive turning. Returns override action or None."""
         if len(history) < 4:
@@ -71,7 +177,7 @@ class LLMPolicy(DecisionPolicy):
 
         recent = [h.action for h in history[-6:]]
 
-        # Pattern 1: LEFT-RIGHT-LEFT-RIGHT oscillation (alternating turns)
+        # Pattern 1: LEFT-RIGHT-LEFT-RIGHT oscillation
         if len(recent) >= 4:
             last4 = recent[-4:]
             if last4 in (["TURN_LEFT", "TURN_RIGHT", "TURN_LEFT", "TURN_RIGHT"],
@@ -84,7 +190,7 @@ class LLMPolicy(DecisionPolicy):
         if turn_count >= 5 and forward_count == 0:
             return "MOVE_FORWARD"
 
-        # Pattern 3: 8+ consecutive turns across longer history
+        # Pattern 3: 8+ consecutive turns
         if len(history) >= 8:
             last8 = [h.action for h in history[-8:]]
             if all(a in TURN_ACTIONS for a in last8):
@@ -92,52 +198,13 @@ class LLMPolicy(DecisionPolicy):
 
         return None
 
-    def _build_prompt(self, task, observation, perception, history):
-        # Determine available actions
-        if task.task_type == "interaction" and task.interact_action:
-            interact_action = f"INTERACT_{task.interact_action.upper()}"
-            available = NAV_ACTIONS + [interact_action]
-        else:
-            available = NAV_ACTIONS
-
-        # Summarize detections
-        det_summary = ", ".join(f"{d.label}({d.confidence:.2f})" for d in perception.detections) if perception.detections else "None"
-
-        # Summarize recent actions
-        recent = [h.action for h in history[-8:]] if history else []
-
-        # Count recent turns vs forwards
-        recent_turns = sum(1 for a in recent[-6:] if a in TURN_ACTIONS) if recent else 0
-        recent_forwards = sum(1 for a in recent[-6:] if a == "MOVE_FORWARD") if recent else 0
-
-        return f"""You are an indoor navigation agent. Choose the next action to reach the target object.
-
-CRITICAL RULES:
-- Do NOT oscillate between TURN_LEFT and TURN_RIGHT. If you just turned one way, do NOT immediately turn back.
-- If you have been turning for several steps without finding the target, MOVE_FORWARD to explore new areas.
-- Prefer MOVE_FORWARD over turning when the target is not visible and you've already scanned around.
-- If target is visible and NEAR, STOP. If target is in center and FAR, MOVE_FORWARD.
-
-Task: {task.instruction}
-Target object: {task.target_object}
-Detected objects: {det_summary}
-Target visible: {perception.target_found}
-Target position: {perception.target_detection.screen_position if perception.target_detection else 'N/A'}
-Target distance: {perception.distance_level or 'N/A'}
-Recent actions (last {len(recent)}): {recent}
-Recent turns: {recent_turns}, Recent forwards: {recent_forwards}
-Collision: {observation.collision}
-
-Available actions: {', '.join(available)}
-Output ONLY one action name, nothing else."""
-
-    def _call_llm(self, prompt: str) -> str:
+    def _call_llm(self) -> str:
         if self.client is None:
             raise RuntimeError("OpenAI client not configured")
 
         response = self.client.chat.completions.create(
             model=self.model,
-            messages=[{"role": "user", "content": prompt}],
+            messages=self._messages,
             max_tokens=20,
             temperature=0.0,
             timeout=self.timeout
