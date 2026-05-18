@@ -34,8 +34,14 @@ class CLIPMatcher:
         for det, score in zip(detections, scores):
             det.clip_score = score
 
-        # Return highest scoring detection
+        # Prefer center detections when scores are close (within 0.05)
         best_idx = int(np.argmax(scores))
+        best_score = scores[best_idx]
+        for i, (det, score) in enumerate(zip(detections, scores)):
+            if det.screen_position == "center" and score >= best_score - 0.05:
+                best_idx = i
+                break
+
         return detections[best_idx]
 
     def _compute_clip_scores(self, instruction: str, image: np.ndarray, detections: list[Detection]) -> list[float]:

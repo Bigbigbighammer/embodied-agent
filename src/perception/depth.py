@@ -32,11 +32,15 @@ class HeuristicDepthEstimator(DepthEstimator):
         area_ratio = bbox_area / img_area
 
         if area_ratio > self.near_threshold:
-            return "NEAR"
+            result = "NEAR"
         elif area_ratio > self.far_threshold:
-            return "MEDIUM"
+            result = "MEDIUM"
         else:
-            return "FAR"
+            result = "FAR"
+
+        logger.info(f"Heuristic depth: bbox_area={bbox_area}, img_area={img_area}, "
+                     f"ratio={area_ratio:.4f} -> {result}")
+        return result
 
 
 class DepthAnythingEstimator(DepthEstimator):

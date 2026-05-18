@@ -1,4 +1,5 @@
 import pytest
+from unittest.mock import MagicMock
 from src.agent.controllers import ThorController
 
 
@@ -37,9 +38,22 @@ def test_get_object_positions(controller):
     assert isinstance(positions, dict)
     assert len(positions) > 0
 
-
 def test_get_reachable_positions(controller):
     controller.reset_scene("FloorPlan1", random_seed=42)
     positions = controller.get_reachable_positions()
     assert isinstance(positions, list)
     assert len(positions) > 0
+
+
+
+def test_find_target_object_id_prefers_target_object_over_earlier_pickupable_decoy():
+    ctrl = ThorController({})
+    ctrl._last_event = MagicMock()
+    ctrl._last_event.metadata = {
+        "objects": [
+            {"objectId": "Mug|1", "visible": True, "objectType": "Mug", "pickupable": True},
+            {"objectId": "HousePlant|1", "visible": True, "objectType": "HousePlant", "pickupable": True},
+        ]
+    }
+
+    assert ctrl._find_target_object_id("pickupable", "plant") == "HousePlant|1"

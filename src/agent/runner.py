@@ -27,14 +27,38 @@ class EpisodeRunner:
             # Perceive
             perception = self.perception_pipeline.process(obs, task)
 
+            # Override distance with real AI2-THOR distance when target found
+            if perception.target_found:
+                real_dist = self.controller.distance_to_object(task.target_object)
+                if real_dist is not None:
+                    success_dist = self.config.get("episode", {}).get("success_distance", 1.5)
+                    if real_dist < success_dist:
+                        perception.distance_level = "NEAR"
+                    elif real_dist < success_dist * 3:
+                        perception.distance_level = "MEDIUM"
+                    else:
+                        perception.distance_level = "FAR"
+                    logger.info(f"  [Distance] Real dist to {task.target_object}: {real_dist:.2f}m -> {perception.distance_level}")
+                else:
+                    logger.warning(f"  [Distance] Could not find {task.target_object} in metadata")
+
             # Log perception details
+            raw_detections = perception.raw_detections or perception.detections
+            if raw_detections:
+                raw_details = []
+                for d in raw_detections:
+                    raw_details.append(f"{d.label}(conf={d.confidence:.2f},pos={d.screen_position})")
+                logger.info(f"  [Perception] Raw YOLO detected: {', '.join(raw_details)}")
+            else:
+                logger.info(f"  [Perception] Raw YOLO detected: nothing")
+
             if perception.detections:
                 det_details = []
                 for d in perception.detections:
                     det_details.append(f"{d.label}(conf={d.confidence:.2f},pos={d.screen_position},clip={d.clip_score:.2f})")
-                logger.info(f"  [Perception] YOLO detected: {', '.join(det_details)}")
+                logger.info(f"  [Perception] Target candidates: {', '.join(det_details)}")
             else:
-                logger.info(f"  [Perception] YOLO detected: nothing")
+                logger.info(f"  [Perception] Target candidates: nothing")
 
             if perception.target_found:
                 td = perception.target_detection
@@ -79,26 +103,11 @@ class EpisodeRunner:
 
     def _check_success(self, obs, task):
         """Check success using AI2-THOR metadata (evaluation only, not used in decisions)"""
-        metadata = self.controller.get_object_positions()
-        target_key = task.target_object
-
-        # Try to find target in metadata (match by object type, case-insensitive)
-        target_pos = None
-        for obj_type, pos in metadata.items():
-            if obj_type.lower() == target_key.lower() or target_key.lower() in obj_type.lower():
-                target_pos = pos
-                break
-
-        if target_pos is None:
+        real_dist = self.controller.distance_to_object(task.target_object)
+        if real_dist is None:
             return False
-
-        # Check distance
-        dx = obs.agent_position["x"] - target_pos["x"]
-        dz = obs.agent_position["z"] - target_pos["z"]
-        distance = np.sqrt(dx*dx + dz*dz)
         threshold = self.config.get("episode", {}).get("success_distance", 1.5)
-
-        return distance < threshold
+        return real_dist < threshold
 
     def _compute_path_length(self, history):
         """Compute actual path length from action history.

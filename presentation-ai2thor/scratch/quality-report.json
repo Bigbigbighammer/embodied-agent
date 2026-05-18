@@ -1,0 +1,14 @@
+{
+  "workspace": "D:\\Project4P\\embodied-agent\\presentation-ai2thor",
+  "pptx": "D:\\Project4P\\embodied-agent\\presentation-ai2thor\\output\\output.pptx",
+  "checks": {
+    "output_hygiene": {
+      "output_dir": "D:\\Project4P\\embodied-agent\\presentation-ai2thor\\output",
+      "unexpected_files": []
+    }
+  },
+  "failures": [
+    "PPTX package inspection failed: unzip -Z1 D:\\Project4P\\embodied-agent\\presentation-ai2thor\\output\\output.pptx failed"
+  ],
+  "warnings": []
+}

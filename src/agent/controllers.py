@@ -11,6 +11,12 @@ ACTION_MAP = {
     "TURN_RIGHT": "RotateRight",
 }
 
+# Smaller rotation for fine-grained control
+SMALL_TURN_DEGREES = 30
+
+# Success distance threshold (meters)
+SUCCESS_DISTANCE = 1.5
+
 
 class ThorController:
     def __init__(self, config: dict):
@@ -18,6 +24,7 @@ class ThorController:
         self._controller = None
         self._last_event = None
         self._step_count = 0
+        self._success_distance = config.get("episode", {}).get("success_distance", SUCCESS_DISTANCE)
 
     def _ensure_controller(self):
         """Lazy-init AI2-THOR controller"""
@@ -79,16 +86,20 @@ class ThorController:
 
         if action in ACTION_MAP:
             self._last_event = self._controller.step(action=ACTION_MAP[action])
+        elif action == "TURN_LEFT_SMALL":
+            self._last_event = self._controller.step(action="RotateLeft", degrees=SMALL_TURN_DEGREES)
+        elif action == "TURN_RIGHT_SMALL":
+            self._last_event = self._controller.step(action="RotateRight", degrees=SMALL_TURN_DEGREES)
         elif action.startswith("INTERACT_OPEN"):
             self._last_event = self._controller.step(
-                action="OpenObject", objectId=self._find_target_object_id()
+                action="OpenObject", objectId=self._find_target_object_id("openable")
             )
         elif action.startswith("INTERACT_PICKUP"):
             self._last_event = self._controller.step(
-                action="PickupObject", objectId=self._find_target_object_id()
+                action="PickupObject", objectId=self._find_target_object_id("pickupable")
             )
         elif action.startswith("INTERACT_TOGGLE"):
-            obj_id = self._find_target_object_id()
+            obj_id = self._find_target_object_id("toggleable")
             obj = self._find_object_by_id(obj_id)
             if obj and obj.get("isOn", False):
                 self._last_event = self._controller.step(
@@ -104,10 +115,13 @@ class ThorController:
 
         return self._get_observation()
 
-    def _find_target_object_id(self) -> str:
-        """Find the first visible interactable object"""
+    def _find_target_object_id(self, interaction_property: str | None = None) -> str:
+        """Find the first visible object that supports the requested interaction."""
+        interaction_properties = (interaction_property,) if interaction_property else ("openable", "pickupable", "toggleable")
         for obj in self._last_event.metadata["objects"]:
-            if obj["visible"] and obj["interactable"]:
+            if not obj.get("visible", False):
+                continue
+            if any(obj.get(prop, False) for prop in interaction_properties):
                 return obj["objectId"]
         return ""
 
@@ -140,6 +154,28 @@ class ThorController:
                     "objectId": obj["objectId"],
                 }
         return result
+
+    def distance_to_object(self, target_object: str) -> float | None:
+        """Get real distance from agent to target object using AI2-THOR metadata.
+        Returns distance in meters, or None if object not found."""
+        agent = self._last_event.metadata["agent"]
+        ax, az = agent["position"]["x"], agent["position"]["z"]
+
+        target_lower = target_object.lower()
+        best_dist = None
+        for obj in self._last_event.metadata["objects"]:
+            obj_type = obj["objectType"]
+            # Match: exact, substring, or common aliases
+            obj_lower = obj_type.lower()
+            if (obj_lower == target_lower or
+                target_lower in obj_lower or
+                obj_lower in target_lower):
+                dx = ax - obj["position"]["x"]
+                dz = az - obj["position"]["z"]
+                dist = float(np.sqrt(dx*dx + dz*dz))
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+        return best_dist
 
     def stop(self):
         """Stop the AI2-THOR controller"""

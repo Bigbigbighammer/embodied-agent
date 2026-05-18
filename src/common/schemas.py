@@ -36,6 +36,7 @@ class PerceptionResult:
     target_found: bool
     target_detection: Detection | None
     distance_level: str | None    # "NEAR" | "MEDIUM" | "FAR"
+    raw_detections: list[Detection] = field(default_factory=list)
 
 
 @dataclass

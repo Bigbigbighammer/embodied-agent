@@ -13,6 +13,67 @@ def make_obs():
                        scene_name="FloorPlan1", agent_position={"x":0,"y":0,"z":0},
                        agent_heading=0.0, collision=False)
 
+
+def test_pipeline_preserves_raw_yolo_detections_separate_from_target_candidates():
+    """Pipeline should expose raw YOLO detections separately from target-filtered candidates."""
+    raw_detections = [
+        Detection(label="microwave", bbox=[20, 20, 80, 80], confidence=0.91,
+                  screen_position="center", clip_score=0.0),
+        Detection(label="chair", bbox=[100, 100, 180, 220], confidence=0.84,
+                  screen_position="right", clip_score=0.0),
+    ]
+
+    mock_detector = MagicMock()
+    mock_detector.detect.return_value = raw_detections
+    pipeline = PerceptionPipeline(detector=mock_detector, matcher=None,
+                                  depth_estimator=HeuristicDepthEstimator())
+
+    obs = make_obs()
+    result = pipeline.process(obs, make_task("chair"))
+
+    assert result.raw_detections == raw_detections
+    assert result.detections == [raw_detections[1]]
+    assert result.target_detection == raw_detections[1]
+    mock_detector.detect.assert_called_once()
+    args, kwargs = mock_detector.detect.call_args
+    assert args[0] is obs.rgb_image
+    assert kwargs == {}
+
+
+def test_pipeline_matches_single_word_target_to_multi_word_yolo_label():
+    raw_detections = [
+        Detection(label="potted plant", bbox=[100, 100, 180, 220], confidence=0.69,
+                  screen_position="center", clip_score=0.0),
+    ]
+
+    mock_detector = MagicMock()
+    mock_detector.detect.return_value = raw_detections
+    pipeline = PerceptionPipeline(detector=mock_detector, matcher=None,
+                                  depth_estimator=HeuristicDepthEstimator())
+
+    result = pipeline.process(make_obs(), make_task("plant"))
+
+    assert result.detections == raw_detections
+    assert result.target_found is True
+    assert result.target_detection == raw_detections[0]
+
+
+def test_pipeline_does_not_match_partial_word_target_to_yolo_label():
+    raw_detections = [
+        Detection(label="potted plant", bbox=[100, 100, 180, 220], confidence=0.69,
+                  screen_position="center", clip_score=0.0),
+    ]
+
+    mock_detector = MagicMock()
+    mock_detector.detect.return_value = raw_detections
+    pipeline = PerceptionPipeline(detector=mock_detector, matcher=None,
+                                  depth_estimator=HeuristicDepthEstimator())
+
+    result = pipeline.process(make_obs(), make_task("ant"))
+
+    assert result.detections == []
+    assert result.target_found is False
+
 def test_pipeline_rule_mode_no_detector():
     """Pipeline with matcher=None should use label matching"""
     mock_detector = MagicMock()

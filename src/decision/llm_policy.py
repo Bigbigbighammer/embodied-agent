@@ -8,12 +8,16 @@ from src.common.logger import setup_logger
 
 logger = setup_logger("llm_policy")
 
-VALID_ACTIONS = ["MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT", "STOP",
-                 "INTERACT_OPEN", "INTERACT_PICKUP", "INTERACT_TOGGLE"]
+# IMPORTANT: longer action names first so TURN_LEFT_SMALL matches before TURN_LEFT
+VALID_ACTIONS = [
+    "TURN_LEFT_SMALL", "TURN_RIGHT_SMALL",
+    "MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT",
+    "STOP", "INTERACT_OPEN", "INTERACT_PICKUP", "INTERACT_TOGGLE",
+]
 
-NAV_ACTIONS = ["MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT", "STOP"]
+NAV_ACTIONS = ["MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT", "TURN_LEFT_SMALL", "TURN_RIGHT_SMALL", "STOP"]
 
-TURN_ACTIONS = {"TURN_LEFT", "TURN_RIGHT"}
+TURN_ACTIONS = {"TURN_LEFT", "TURN_RIGHT", "TURN_LEFT_SMALL", "TURN_RIGHT_SMALL"}
 
 # Max conversation turns to keep (bounds token usage)
 MAX_CONVERSATION_TURNS = 20
@@ -31,6 +35,9 @@ class LLMPolicy(DecisionPolicy):
         self._messages: list[dict] = []
         self._current_task_desc: str = ""
 
+        # Small turn tracking to prevent micro-oscillation
+        self._consecutive_small_turns: int = 0
+
         # Init OpenAI client
         key = api_key or os.environ.get("OPENAI_API_KEY", "")
         base_url = os.environ.get("OPENAI_BASE_URL", None)
@@ -43,42 +50,58 @@ class LLMPolicy(DecisionPolicy):
                perception: PerceptionResult, history: list[ActionDecision]) -> ActionDecision:
         start = time.time()
 
-        # Anti-loop: if oscillating or excessive turning, force forward
+        # === Hybrid strategy ===
+        # Target visible → deterministic rules (fast, correct, no LLM needed)
+        # Target not visible → LLM exploration (intelligent scanning/searching)
+
+        # Priority 1: Collision override (deterministic)
+        if observation.collision:
+            action = self._collision_action(history)
+            latency = (time.time() - start) * 1000
+            logger.info(f"  [Hybrid] Collision -> {action}")
+            self._append_observation(observation, perception, forced=f"collision->{action}")
+            return ActionDecision(action=action, reason="Collision detected",
+                                   policy_name="llm_hybrid", latency_ms=latency)
+
+        # Priority 2: Target visible → deterministic approach rules
+        if perception.target_found and perception.target_detection:
+            action = self._target_approach_action(task, perception)
+            if action:
+                latency = (time.time() - start) * 1000
+                logger.info(f"  [Hybrid] Target visible ({perception.target_detection.screen_position}, "
+                           f"{perception.distance_level}) -> {action}")
+                self._append_observation(observation, perception, forced=f"approach->{action}")
+                return ActionDecision(action=action, reason=f"Target approach: {action}",
+                                       policy_name="llm_hybrid", latency_ms=latency)
+
+        # Priority 3: Target NOT visible → LLM exploration
+        # Anti-loop check before calling LLM
         loop_action = self._detect_loop(history)
         if loop_action:
             latency = (time.time() - start) * 1000
-            logger.info(f"Loop detected, overriding with {loop_action}")
+            logger.info(f"  [Hybrid] Loop detected -> {loop_action}")
             self._append_observation(observation, perception, forced=f"loop_break->{loop_action}")
-            return ActionDecision(
-                action=loop_action,
-                reason=f"Breaking oscillation loop",
-                policy_name="llm_loop_break",
-                latency_ms=latency,
-            )
+            return ActionDecision(action=loop_action, reason="Breaking oscillation loop",
+                                   policy_name="llm_hybrid", latency_ms=latency)
 
         # Initialize conversation on first call for this task
         task_desc = f"{task.instruction}|{task.target_object}"
         if task_desc != self._current_task_desc:
             self._messages = []
             self._current_task_desc = task_desc
+            self._consecutive_small_turns = 0
             self._messages.append({"role": "system", "content": self._build_system_prompt(task)})
 
         try:
-            # Append current observation as user message
             obs_msg = self._build_observation_message(observation, perception, history)
             self._messages.append({"role": "user", "content": obs_msg})
-
-            # Trim conversation to stay within limits
             self._trim_conversation()
 
             response = self._call_llm()
             action = self._parse_action(response)
 
-            # Log LLM conversation details
-            logger.info(f"  [LLM] Conversation turns: {len(self._messages)//2}")
-            logger.info(f"  [LLM] Raw response: '{response}' -> parsed: '{action}'")
+            logger.info(f"  [LLM] Turns: {len(self._messages)//2}, Raw: '{response}' -> '{action}'")
 
-            # Record LLM's decision as assistant message
             self._messages.append({"role": "assistant", "content": action})
 
             if self._validate(action):
@@ -92,6 +115,50 @@ class LLMPolicy(DecisionPolicy):
             logger.warning(f"LLM error: {e}, falling back to rule")
             return self._fallback(task, observation, perception, history, start)
 
+    def _collision_action(self, history: list[ActionDecision]) -> str:
+        """Deterministic collision response."""
+        # If repeatedly colliding, turn the other way
+        if len(history) >= 2 and history[-1].action == "TURN_LEFT":
+            return "TURN_RIGHT"
+        if len(history) >= 2 and history[-1].action == "TURN_RIGHT":
+            return "TURN_LEFT"
+        return "TURN_LEFT"
+
+    def _target_approach_action(self, task: TaskSpec, perception: PerceptionResult) -> str | None:
+        """Deterministic rules for approaching a visible target.
+        Returns action or None if no clear rule applies."""
+        td = perception.target_detection
+        dist = perception.distance_level
+
+        # Target on left/right → small turn to center (30°)
+        if td.screen_position == "left":
+            self._consecutive_small_turns += 1
+            if self._consecutive_small_turns >= 4:
+                # Stuck turning — just move forward to close distance
+                self._consecutive_small_turns = 0
+                return "MOVE_FORWARD"
+            return "TURN_LEFT_SMALL"
+        if td.screen_position == "right":
+            self._consecutive_small_turns += 1
+            if self._consecutive_small_turns >= 4:
+                self._consecutive_small_turns = 0
+                return "MOVE_FORWARD"
+            return "TURN_RIGHT_SMALL"
+
+        # Target centered — reset small turn counter
+        self._consecutive_small_turns = 0
+
+        if td.screen_position == "center":
+            if dist == "NEAR":
+                if task.task_type == "interaction" and task.interact_action:
+                    return f"INTERACT_{task.interact_action.upper()}"
+                return "STOP"
+            else:
+                # FAR or MEDIUM or None → move forward
+                return "MOVE_FORWARD"
+
+        return None  # fallback to LLM
+
     def _build_system_prompt(self, task) -> str:
         """Build the system prompt that persists across the conversation."""
         if task.task_type == "interaction" and task.interact_action:
@@ -99,21 +166,23 @@ class LLMPolicy(DecisionPolicy):
         else:
             available = NAV_ACTIONS
 
-        return f"""You are an indoor navigation agent in a 3D environment. Your goal is to find and reach the target object.
+        return f"""You are an indoor exploration agent. Your target object is NOT currently visible — your job is to FIND it.
 
-MISSION: {task.instruction}
 TARGET: {task.target_object}
+MISSION: {task.instruction}
 
-RULES:
-1. You see through a front-facing camera (90° field of view). You CANNOT see behind or to the sides.
-2. Each step you get an observation with detected objects, collision info, and heading.
-3. Do NOT oscillate between TURN_LEFT and TURN_RIGHT — pick a direction and commit.
-4. If you've been turning without finding the target, MOVE_FORWARD to explore new areas.
-5. If collision=True, you just hit a wall. Do NOT MOVE_FORWARD again — turn instead.
-6. Use your conversation memory: remember what you've seen and where you've been.
-7. STOP only when target is visible and NEAR. Do NOT STOP if target is not found.
+AVAILABLE ACTIONS:
+- TURN_LEFT / TURN_RIGHT: rotate 90° (for scanning)
+- MOVE_FORWARD: move ahead 0.25m (for exploring new areas)
 
-ACTIONS: {', '.join(available)}
+Note: When target becomes visible, approach/stop is handled automatically.
+
+EXPLORATION STRATEGY:
+1. SCAN: Turn to check all directions. Prefer TURN_RIGHT for consistent scanning.
+2. EXPLORE: After scanning 360° without finding target, MOVE_FORWARD to a new area, then scan again.
+3. AVOID WALLS: If you just collided, do NOT go forward — turn instead.
+4. MEMORY: Track which directions you've checked. Don't re-scan the same direction wastefully.
+
 Respond with ONLY one action name per turn."""
 
     def _build_observation_message(self, observation, perception, history) -> str:
